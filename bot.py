@@ -11,7 +11,6 @@ from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 import yt_dlp
 
-# Environment Variables
 # Environment Variables from Railway
 API_ID = int(os.getenv("API_ID", 27579748))
 API_HASH = os.getenv("API_HASH", "d9fe634f57b0b7105d4f531fecd40157")
@@ -55,6 +54,7 @@ def check_cancellation(task_id):
         raise Exception("Task was cancelled by user.")
 
 def is_video_stream(file_path):
+    """Checks if the raw file contains a valid video stream for thumbnails/streaming."""
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file_path]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -70,20 +70,6 @@ def get_video_duration(file_path):
         return int(float(duration)) if duration else 0
     except Exception:
         return 0
-
-def convert_to_playable_mp4(input_path, output_path):
-    command = [
-        "ffmpeg", "-i", input_path,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "26", "-preset", "ultrafast",
-        "-threads", "1", "-max_muxing_queue_size", "1024",
-        "-c:a", "aac", "-b:a", "128k",
-        output_path, "-y"
-    ]
-    try:
-        subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-    except subprocess.CalledProcessError as e:
-        error_msg = e.stderr[-1000:] if e.stderr else "Unknown FFmpeg crash."
-        raise Exception(f"FFmpeg Transcode Error: \n{error_msg}")
 
 def extract_random_hq_thumbnail(video_path, output_thumb, duration):
     try:
@@ -131,8 +117,9 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
             asyncio.run_coroutine_threadsafe(
                 update_progress_ui(task_id, status_msg, "📥 **Downloading via yt-dlp...**", name, downloaded, total), client.loop
             )
+            
     ydl_opts = {
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestimage/best',
         'merge_output_format': 'mp4',
         'outtmpl': f'{dl_dir}/%(title)s.%(ext)s',
         'progress_hooks': [ytdl_hook],
@@ -194,29 +181,22 @@ async def core_leech_processor(client: Client, message: Message):
                 clean_name = url.split("?")[0].split("/")[-1]
                 target_output = os.path.join(dl_dir, clean_name if clean_name and "." in clean_name else f"file_{task_id}.bin")
                 
-                # 1. Direct explicit files (bypass scraping)
                 if re.search(r'\.(jpg|jpeg|png|gif|webp|pdf|zip|rar|txt|iso|mp4|mkv)$', url, re.IGNORECASE):
                     await download_direct_file(url, target_output, task_id, status_msg, client)
-                
-                # 2. Instagram / Image Boards (gallery-dl handles carousels best)
                 elif "instagram.com" in url or "pinterest.com" in url:
-                    await status_msg.edit_text("📥 **Scraping via gallery-dl (Optimized for Carousels/Posts)...**")
+                    await status_msg.edit_text("📥 **Scraping via gallery-dl...**")
                     cmd = ["gallery-dl", "-d", dl_dir, url]
                     process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                     await process.communicate()
                     
-                    # Fallback: If gallery-dl failed to get anything (e.g., some Reels), try yt-dlp
                     if not any(os.path.isfile(os.path.join(r, f)) for r, d, files in os.walk(dl_dir) for f in files):
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
-                
-                # 3. Everything Else (YouTube, TikTok, Twitter -> yt-dlp)
                 else:
                     try:
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
                     except Exception as yt_err:
                         if "Task Cancelled" in str(yt_err): raise Exception("Task was cancelled by user.")
                         try:
-                            # Final Fallback to direct download
                             await download_direct_file(url, target_output, task_id, status_msg, client)
                         except Exception as dl_err:
                             if "WEBPAGE_DETECTED" in str(dl_err): raise Exception(f"Failed to scrape site: {str(yt_err)}")
@@ -226,11 +206,10 @@ async def core_leech_processor(client: Client, message: Message):
             actual_files = []
             for root, dirs, files in os.walk(dl_dir):
                 for f in files:
-                    # Ignore temp download files and metadata JSONs
                     if not f.endswith(('.part', '.aria2', '.ytdl', '.sqlite3', '.json')):
                         actual_files.append(os.path.join(root, f))
             
-            actual_files.sort() # Keeps carousel images in the correct order
+            actual_files.sort()
             total_files = len(actual_files)
             
             if total_files == 0:
@@ -239,17 +218,10 @@ async def core_leech_processor(client: Client, message: Message):
             for idx, file_path in enumerate(actual_files, 1):
                 check_cancellation(task_id)
                 base_name, ext = os.path.splitext(file_path)
-                is_vid = is_video_stream(file_path)
                 
-                # Transcoding Document/WebM to MP4
-                if is_vid and ext.lower() != ".mp4":
-                    await status_msg.edit_text(f"🔄 **Remuxing File {idx}/{total_files} to playable MP4...**")
-                    mp4_path = base_name + ".mp4"
-                    convert_to_playable_mp4(file_path, mp4_path)
-                    if os.path.exists(file_path): os.remove(file_path)
-                    file_path = mp4_path
+                # Check if file has a valid video stream
+                is_vid = is_video_stream(file_path)
 
-                # Thumbnails
                 final_thumb = None
                 vid_duration = 0
                 telegram_thumb = f"{base_name}_hq_thumb.jpg"
@@ -261,7 +233,6 @@ async def core_leech_processor(client: Client, message: Message):
                     if extract_random_hq_thumbnail(file_path, telegram_thumb, vid_duration):
                         final_thumb = telegram_thumb
 
-                # Upload File
                 display_name = os.path.basename(file_path)
                 
                 async def upload_callback(current, total):
@@ -269,6 +240,7 @@ async def core_leech_processor(client: Client, message: Message):
                     title = f"📤 **Uploading File {idx} of {total_files}...**"
                     await update_progress_ui(task_id, status_msg, title, display_name, current, total)
 
+                # Send raw file directly without re-encoding
                 if is_vid or file_path.lower().endswith(".mp4"):
                     await client.send_video(
                         chat_id=message.chat.id,
@@ -287,7 +259,6 @@ async def core_leech_processor(client: Client, message: Message):
                         progress=upload_callback
                     )
                 
-                # Cleanup individual file after successful upload
                 os.remove(file_path)
 
             await status_msg.delete()
@@ -303,5 +274,5 @@ async def core_leech_processor(client: Client, message: Message):
             subprocess.run(["rm", "-rf", dl_dir])
 
 if __name__ == "__main__":
-    print("Hybrid Scraper Bot Live (yt-dlp + gallery-dl).")
+    print("Hybrid Scraper Bot Live (Zero Re-Encoding).")
     app.run()
