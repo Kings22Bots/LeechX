@@ -61,8 +61,17 @@ def is_video_stream(file_path):
     except Exception:
         return False
 
+def get_video_duration(file_path):
+    """Safely extracts the video duration in seconds for Telegram."""
+    try:
+        cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file_path]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        duration = res.stdout.strip()
+        return int(float(duration)) if duration else 0
+    except Exception:
+        return 0
+
 def convert_to_playable_mp4(input_path, output_path):
-    # Changed preset to ultrafast and added memory buffers to prevent server crashes on large files
     command = [
         "ffmpeg", "-i", input_path,
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "26", "-preset", "ultrafast",
@@ -76,11 +85,8 @@ def convert_to_playable_mp4(input_path, output_path):
         error_msg = e.stderr[-1000:] if e.stderr else "Unknown FFmpeg crash. Possibly Out Of Memory."
         raise Exception(f"FFmpeg Transcode Error: \n{error_msg}")
 
-def extract_random_hq_thumbnail(video_path, output_thumb):
+def extract_random_hq_thumbnail(video_path, output_thumb, duration):
     try:
-        cmd_ffprobe = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", video_path]
-        result = subprocess.run(cmd_ffprobe, stdout=subprocess.PIPE, text=True, check=True)
-        duration = float(result.stdout.strip())
         ss_time = random.uniform(duration * 0.1, duration * 0.9) if duration > 5 else 1
         
         command_ffmpeg = [
@@ -101,7 +107,6 @@ async def download_direct_file(url, output_path, task_id, status_msg, client):
             
             content_type = response.headers.get('Content-Type', '').split(';')[0]
             
-            # PREVENT DOWNLOADING WEBPAGES:
             if 'text/html' in content_type:
                 raise Exception("This link points to a webpage (HTML), not a direct media file. Please provide a direct image/video URL, or a site supported by yt-dlp.")
                 
@@ -192,7 +197,6 @@ async def core_leech_processor(client: Client, message: Message):
                             )
                     
                     ydl_opts = {
-                        # NEW: Force YouTube and other sites to give us MP4 directly to prevent OOM transcoding crashes!
                         'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
                         'outtmpl': f'{dl_dir}/%(title)s.%(ext)s',
                         'progress_hooks': [ytdl_hook],
@@ -233,13 +237,18 @@ async def core_leech_processor(client: Client, message: Message):
                 if os.path.exists(video_filename): os.remove(video_filename)
                 video_filename = mp4_filename
 
-            # --- THUMBNAILING ---
+            # --- METADATA & THUMBNAILING ---
             final_thumb = None
+            vid_duration = 0
             telegram_thumb = f"{base_name}_hq_thumb.jpg"
+            
             if is_vid or video_filename.lower().endswith(".mp4"):
                 check_cancellation(task_id)
+                vid_duration = get_video_duration(video_filename) # Extract the explicit duration
+                
                 await status_msg.edit_text("🖼 **Extracting highly-optimized frame preview...**")
-                if extract_random_hq_thumbnail(video_filename, telegram_thumb):
+                # Passed duration directly to the thumb function to save a redundant ffprobe call
+                if extract_random_hq_thumbnail(video_filename, telegram_thumb, vid_duration):
                     final_thumb = telegram_thumb
 
             # --- UPLOAD PHASE ---
@@ -256,6 +265,7 @@ async def core_leech_processor(client: Client, message: Message):
                     video=video_filename,
                     caption=f"🎬 **File Name:** `{display_name}`",
                     thumb=final_thumb,
+                    duration=vid_duration, # Force Telegram to use the real duration!
                     supports_streaming=True,
                     progress=upload_callback
                 )
