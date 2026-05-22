@@ -1,4 +1,5 @@
 pyrogram
 tgcrypto
-yt-dlp
 aiohttp
+yt-dlp
+gallery-dl
