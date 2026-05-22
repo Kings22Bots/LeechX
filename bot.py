@@ -7,6 +7,7 @@ import glob
 import random
 import aiohttp
 import mimetypes
+import html as pyhtml
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 import yt_dlp
@@ -20,6 +21,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "8934301124:AAHEujpdCPQxcff6HjkDJ3QceTj63kZPQ
 app = Client("leech_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
 SEMAPHORE = asyncio.Semaphore(5)
+GDRIVE_LOCK = asyncio.Lock() # Prevents folder mixing when extracting GDrive filenames
 active_tasks = {}
 last_update_time = {}
 
@@ -85,16 +87,38 @@ def extract_random_hq_thumbnail(video_path, output_thumb, duration):
     except Exception:
         return False
 
-async def download_direct_file(url, output_path, task_id, status_msg, client):
+async def download_direct_file(url, output_path, task_id, status_msg, client, attempt_og=True):
     async with aiohttp.ClientSession() as session:
-        async with session.get(url) as response:
+        async with session.get(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}) as response:
             response.raise_for_status()
             content_type = response.headers.get('Content-Type', '').split(';')[0]
+            
+            # --- THE PINTEREST/INSTAGRAM HTML RESCUE SCRAPER ---
             if 'text/html' in content_type:
+                if attempt_og:
+                    html_text = await response.text()
+                    # Hunts for OpenGraph hidden media tags inside the webpage
+                    v_match = re.search(r'property="og:video(?:[:a-zA-Z0-9]+)?"\s+content="([^"]+)"|content="([^"]+)"\s+property="og:video(?:[:a-zA-Z0-9]+)?"', html_text, re.IGNORECASE)
+                    i_match = re.search(r'property="og:image(?:[:a-zA-Z0-9]+)?"\s+content="([^"]+)"|content="([^"]+)"\s+property="og:image(?:[:a-zA-Z0-9]+)?"', html_text, re.IGNORECASE)
+                    
+                    media_url = None
+                    if v_match: media_url = v_match.group(1) or v_match.group(2)
+                    elif i_match: media_url = i_match.group(1) or i_match.group(2)
+                    
+                    if media_url:
+                        media_url = pyhtml.unescape(media_url)
+                        clean_name = media_url.split("?")[0].split("/")[-1]
+                        if not clean_name or "." not in clean_name:
+                            clean_name = f"extracted_media_{task_id}.bin"
+                        new_output = os.path.join(os.path.dirname(output_path), clean_name)
+                        await status_msg.edit_text("🔎 **Webpage detected. Ripping direct media link from HTML...**")
+                        return await download_direct_file(media_url, new_output, task_id, status_msg, client, attempt_og=False)
                 raise Exception("WEBPAGE_DETECTED")
+            
             if output_path.endswith('.bin'):
                 ext = mimetypes.guess_extension(content_type)
                 if ext: output_path = output_path.replace('.bin', ext)
+            
             total_size = int(response.headers.get('Content-Length', 0))
             downloaded = 0
             filename = os.path.basename(output_path)
@@ -119,7 +143,6 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
             )
             
     ydl_opts = {
-        # FIX: More robust fallback chain. If it can't find an MP4, it grabs any video, then any file, then any image.
         'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best/bestimage',
         'merge_output_format': 'mp4',
         'outtmpl': f'{dl_dir}/%(title)s.%(ext)s',
@@ -141,7 +164,6 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
         if "Task Cancelled" in str(e): 
             raise Exception("Task was cancelled by user.")
             
-        # FIX: Broader string matching so grammatical changes like "is" don't break the fallback.
         err_msg = str(e).lower()
         if "no video" in err_msg or "requested format" in err_msg or "format is not available" in err_msg:
             asyncio.run_coroutine_threadsafe(status_msg.edit_text("🖼 **Image post detected. Extracting high-quality image...**"), client.loop)
@@ -157,6 +179,27 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
             await client.loop.run_in_executor(None, extract_img)
         else:
             raise e
+
+def gdrive_dl_sync(url, dl_dir):
+    """Synchronous safe extractor for Google Drive metadata naming"""
+    match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
+    file_id = match.group(1) if match else None
+    if not file_id:
+        match = re.search(r'id=([a-zA-Z0-9_-]+)', url)
+        file_id = match.group(1) if match else None
+        
+    cwd = os.getcwd()
+    os.chdir(dl_dir) # Force gdown to use the download directory so it saves correctly
+    try:
+        if file_id:
+            res = gdown.download(id=file_id, quiet=False)
+        else:
+            res = gdown.download(url=url, quiet=False)
+        if res:
+            return os.path.join(cwd, dl_dir, res)
+        return None
+    finally:
+        os.chdir(cwd)
 
 @app.on_callback_query(filters.regex(r"^cancel_(\d+)$"))
 async def cancel_handler(client: Client, callback_query: CallbackQuery):
@@ -205,22 +248,11 @@ async def core_leech_processor(client: Client, message: Message):
                 clean_name = url.split("?")[0].split("/")[-1]
                 target_output = os.path.join(dl_dir, clean_name if clean_name and "." in clean_name else f"file_{task_id}.bin")
                 
-                # 1. Google Drive Dedicated Route
+                # 1. Google Drive Dedicated Route (Now extracts official filenames flawlessly)
                 if "drive.google.com" in url or "docs.google.com" in url:
                     await status_msg.edit_text("📥 **Downloading from Google Drive...**")
-                    def gdrive_dl():
-                        match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
-                        file_id = match.group(1) if match else None
-                        if not file_id:
-                            match = re.search(r'id=([a-zA-Z0-9_-]+)', url)
-                            file_id = match.group(1) if match else None
-                            
-                        if file_id:
-                            return gdown.download(id=file_id, output=target_output, quiet=False)
-                        else:
-                            return gdown.download(url=url, output=target_output, quiet=False)
-                            
-                    video_filename = await client.loop.run_in_executor(None, gdrive_dl)
+                    async with GDRIVE_LOCK:
+                        video_filename = await client.loop.run_in_executor(None, gdrive_dl_sync, url, dl_dir)
                     if not video_filename:
                         raise Exception("Google Drive download failed. Ensure the link is public ('Anyone with the link can view').")
                 
@@ -245,6 +277,7 @@ async def core_leech_processor(client: Client, message: Message):
                     except Exception as yt_err:
                         if "Task Cancelled" in str(yt_err): raise Exception("Task was cancelled by user.")
                         try:
+                            # Final fallback triggers the OpenGraph HTML Scraper
                             await download_direct_file(url, target_output, task_id, status_msg, client)
                         except Exception as dl_err:
                             if "WEBPAGE_DETECTED" in str(dl_err):
@@ -267,16 +300,16 @@ async def core_leech_processor(client: Client, message: Message):
             for idx, file_path in enumerate(actual_files, 1):
                 check_cancellation(task_id)
                 base_name, ext = os.path.splitext(file_path)
-                
-                is_vid = is_video_stream(file_path)
 
-                # TRICK TELEGRAM: Rename WebM to MP4 natively!
-                if is_vid and ext.lower() == ".webm":
+                # --- TELEGRAM PLAYABLE VIDEO HACK ---
+                # Move this to the top! Instantly renames .webm to .mp4 so Telegram native players accept it
+                if ext.lower() == ".webm":
                     new_path = base_name + ".mp4"
                     os.rename(file_path, new_path)
                     file_path = new_path
                     base_name, ext = os.path.splitext(file_path)
-
+                
+                is_vid = is_video_stream(file_path)
                 final_thumb = None
                 vid_duration = 0
                 telegram_thumb = f"{base_name}_hq_thumb.jpg"
@@ -329,5 +362,5 @@ async def core_leech_processor(client: Client, message: Message):
             subprocess.run(["rm", "-rf", dl_dir])
 
 if __name__ == "__main__":
-    print("Hybrid Scraper Bot Live (GDrive Patched + Broad Image Fallback + WebM Hack).")
+    print("Ultimate Hybrid Bot Live (HTML OG Scraper + Safe GDrive + WebM Hack).")
     app.run()
