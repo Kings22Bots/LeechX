@@ -11,7 +11,6 @@ from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 import yt_dlp
 
-# Environment Variables
 # Environment Variables from Railway
 API_ID = int(os.getenv("API_ID", 27579748))
 API_HASH = os.getenv("API_HASH", "d9fe634f57b0b7105d4f531fecd40157")
@@ -28,7 +27,6 @@ def get_progress_bar(percentage):
     return "🟩" * completed + "⬜" * (10 - completed)
 
 async def update_progress_ui(task_id, status_msg, title, filename, current, total):
-    """Safely updates UI with cancellation tracking."""
     now = time.time()
     msg_id = status_msg.id
     if msg_id not in last_update_time or (now - last_update_time[msg_id]) > 4:
@@ -64,18 +62,18 @@ def is_video_stream(file_path):
         return False
 
 def convert_to_playable_mp4(input_path, output_path):
-    # Added -pix_fmt yuv420p to prevent libx264 crashes on weird Telegram document video formats
+    # Changed preset to ultrafast and added memory buffers to prevent server crashes on large files
     command = [
         "ffmpeg", "-i", input_path,
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-preset", "fast",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "26", "-preset", "ultrafast",
+        "-max_muxing_queue_size", "1024",
         "-c:a", "aac", "-b:a", "128k",
         output_path, "-y"
     ]
     try:
         subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
     except subprocess.CalledProcessError as e:
-        # Increased error log buffer to show the actual root cause instead of stream info
-        error_msg = e.stderr[-1000:] if e.stderr else "Unknown FFmpeg crash."
+        error_msg = e.stderr[-1000:] if e.stderr else "Unknown FFmpeg crash. Possibly Out Of Memory."
         raise Exception(f"FFmpeg Transcode Error: \n{error_msg}")
 
 def extract_random_hq_thumbnail(video_path, output_thumb):
@@ -97,17 +95,19 @@ def extract_random_hq_thumbnail(video_path, output_thumb):
         return False
 
 async def download_direct_file(url, output_path, task_id, status_msg, client):
-    """Downloads files and dynamically fixes extensionless/bin files based on server headers."""
     async with aiohttp.ClientSession() as session:
         async with session.get(url) as response:
             response.raise_for_status()
             
-            # Smart Extension Fixer for Images/Documents lacking proper URLs
+            content_type = response.headers.get('Content-Type', '').split(';')[0]
+            
+            # PREVENT DOWNLOADING WEBPAGES:
+            if 'text/html' in content_type:
+                raise Exception("This link points to a webpage (HTML), not a direct media file. Please provide a direct image/video URL, or a site supported by yt-dlp.")
+                
             if output_path.endswith('.bin'):
-                content_type = response.headers.get('Content-Type', '').split(';')[0]
                 ext = mimetypes.guess_extension(content_type)
                 if ext:
-                    # Rename the file path with the true extension (e.g., .jpg)
                     output_path = output_path.replace('.bin', ext)
             
             total_size = int(response.headers.get('Content-Length', 0))
@@ -182,7 +182,7 @@ async def core_leech_processor(client: Client, message: Message):
                     def ytdl_hook(d):
                         if d['status'] == 'downloading':
                             if active_tasks.get(task_id, {}).get("cancelled"):
-                                raise Exception("Task Cancelled") # Kills yt-dlp safely
+                                raise Exception("Task Cancelled")
                             total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
                             downloaded = d.get('downloaded_bytes', 0)
                             name = os.path.basename(d.get('filename', 'Payload'))
@@ -192,6 +192,8 @@ async def core_leech_processor(client: Client, message: Message):
                             )
                     
                     ydl_opts = {
+                        # NEW: Force YouTube and other sites to give us MP4 directly to prevent OOM transcoding crashes!
+                        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
                         'outtmpl': f'{dl_dir}/%(title)s.%(ext)s',
                         'progress_hooks': [ytdl_hook],
                         'restrictfilenames': True,
@@ -210,7 +212,6 @@ async def core_leech_processor(client: Client, message: Message):
                         video_filename = await client.loop.run_in_executor(None, extract_ytdl)
                     except Exception as e:
                         if "Task Cancelled" in str(e): raise Exception("Task was cancelled by user.")
-                        # Fallback applies smart naming to unknown files extracted directly
                         video_filename = await download_direct_file(url, target_output, task_id, status_msg, client)
 
             if not video_filename or not os.path.exists(video_filename):
@@ -226,7 +227,7 @@ async def core_leech_processor(client: Client, message: Message):
             
             if is_vid and ext.lower() != ".mp4":
                 check_cancellation(task_id)
-                await status_msg.edit_text("🔄 **Document contains video stream. Remuxing to playable MP4...**")
+                await status_msg.edit_text("🔄 **Document contains video stream. Remuxing to playable MP4...**\n*(This may take a while for large files)*")
                 mp4_filename = base_name + ".mp4"
                 convert_to_playable_mp4(video_filename, mp4_filename)
                 if os.path.exists(video_filename): os.remove(video_filename)
