@@ -57,14 +57,12 @@ def check_cancellation(task_id):
         raise Exception("Task was cancelled by user.")
 
 def is_video_stream(file_path):
-    """Safely checks for video streams while strictly ignoring images disguised as video codecs."""
     if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')):
         return False
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file_path]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         codec = res.stdout.strip().lower()
-        # Prevent FFmpeg from treating JPEGs/PNGs as video streams
         if codec in ['mjpeg', 'png', 'webp', 'gif', 'bmp']:
             return False
         return len(codec) > 0
@@ -135,8 +133,6 @@ async def download_direct_file(url, output_path, task_id, status_msg, client, at
                     downloaded += len(chunk)
                     await update_progress_ui(task_id, status_msg, "📥 **Downloading direct file...**", filename, downloaded, total_size)
             
-            # --- FAKE BINARY DETECTOR ---
-            # Catches blocked anti-bot pages disguising themselves as data files
             if output_path.endswith('.bin'):
                 with open(output_path, 'rb') as f:
                     head = f.read(100).lower()
@@ -154,11 +150,11 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
             downloaded = d.get('downloaded_bytes', 0)
             name = os.path.basename(d.get('filename', 'Payload'))
             asyncio.run_coroutine_threadsafe(
-                update_progress_ui(task_id, status_msg, "📥 **Downloading via Engine...**", name, downloaded, total), client.loop
+                update_progress_ui(task_id, status_msg, "📥 **Downloading via yt-dlp...**", name, downloaded, total), client.loop
             )
             
     ydl_opts = {
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best/bestimage',
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', # Strictly searches for video
         'merge_output_format': 'mp4',
         'outtmpl': f'{dl_dir}/%(title)s.%(ext)s',
         'progress_hooks': [ytdl_hook],
@@ -173,27 +169,8 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.extract_info(url, download=True)
             
-    try:
-        await client.loop.run_in_executor(None, extract)
-    except Exception as e:
-        if "Task Cancelled" in str(e): 
-            raise Exception("Task was cancelled by user.")
-            
-        err_msg = str(e).lower()
-        if "no video" in err_msg or "requested format" in err_msg or "format is not available" in err_msg:
-            asyncio.run_coroutine_threadsafe(status_msg.edit_text("🖼 **Image post detected. Extracting high-quality image...**"), client.loop)
-            
-            ydl_img_opts = {
-                'skip_download': True, 
-                'writethumbnail': True, 
-                'outtmpl': f'{dl_dir}/%(title)s',
-            }
-            def extract_img():
-                with yt_dlp.YoutubeDL(ydl_img_opts) as ydl:
-                    ydl.extract_info(url, download=True)
-            await client.loop.run_in_executor(None, extract_img)
-        else:
-            raise e
+    # We run this and let any errors (like "No video found") bubble up to the router!
+    await client.loop.run_in_executor(None, extract)
 
 def gdrive_dl_sync(url, dl_dir):
     match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
@@ -262,6 +239,7 @@ async def core_leech_processor(client: Client, message: Message):
                 clean_name = url.split("?")[0].split("/")[-1]
                 target_output = os.path.join(dl_dir, clean_name if clean_name and "." in clean_name else f"file_{task_id}.bin")
                 
+                # 1. Google Drive Dedicated Route
                 if "drive.google.com" in url or "docs.google.com" in url:
                     await status_msg.edit_text("📥 **Downloading from Google Drive...**")
                     async with GDRIVE_LOCK:
@@ -269,29 +247,35 @@ async def core_leech_processor(client: Client, message: Message):
                     if not video_filename:
                         raise Exception("Google Drive download failed. Ensure the link is public.")
                 
+                # 2. Direct Explicit Files
                 elif re.search(r'\.(jpg|jpeg|png|gif|webp|pdf|zip|rar|txt|iso|mp4|mkv)$', url, re.IGNORECASE):
                     await download_direct_file(url, target_output, task_id, status_msg, client)
                 
-                elif "instagram.com" in url or "pinterest.com" in url:
-                    await status_msg.edit_text("📥 **Scraping via gallery-dl...**")
-                    cmd = ["gallery-dl", "-d", dl_dir, url]
-                    process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                    await process.communicate()
-                    
-                    if not any(os.path.isfile(os.path.join(r, f)) for r, d, files in os.walk(dl_dir) for f in files):
-                        await run_ytdl(url, dl_dir, task_id, status_msg, client)
-                
+                # 3. Dynamic Tool Switcher (yt-dlp for video -> gallery-dl for images)
                 else:
                     try:
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
                     except Exception as yt_err:
                         if "Task Cancelled" in str(yt_err): raise Exception("Task was cancelled by user.")
-                        try:
-                            await download_direct_file(url, target_output, task_id, status_msg, client)
-                        except Exception as dl_err:
-                            if "WEBPAGE_DETECTED" in str(dl_err):
-                                raise Exception(f"Failed to scrape site: {str(yt_err)}")
-                            raise dl_err
+                        
+                        err_msg = str(yt_err).lower()
+                        # If yt-dlp fails to find a video, switch to gallery-dl!
+                        if "no video" in err_msg or "requested format" in err_msg or "format is not available" in err_msg or "unsupported url" in err_msg:
+                            await status_msg.edit_text("🖼 **Image/Carousel detected! Extracting via gallery-dl...**")
+                            cmd = ["gallery-dl", "-d", dl_dir, url]
+                            process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                            await process.communicate()
+                            
+                            # If gallery-dl also fails, try the HTML direct ripper as a final resort
+                            if not any(os.path.isfile(os.path.join(r, f)) for r, d, files in os.walk(dl_dir) for f in files):
+                                try:
+                                    await download_direct_file(url, target_output, task_id, status_msg, client)
+                                except Exception as dl_err:
+                                    if "WEBPAGE_DETECTED" in str(dl_err):
+                                        raise Exception("The site blocked the bot. (Account or Cookie required).")
+                                    raise dl_err
+                        else:
+                            raise Exception(f"Video extraction failed: {str(yt_err)}")
 
             # --- MULTI-FILE UPLOAD LOOP ---
             actual_files = []
@@ -310,6 +294,7 @@ async def core_leech_processor(client: Client, message: Message):
                 check_cancellation(task_id)
                 base_name, ext = os.path.splitext(file_path)
 
+                # Instantly rename .webm to .mp4
                 if ext.lower() == ".webm":
                     new_path = base_name + ".mp4"
                     os.rename(file_path, new_path)
@@ -337,13 +322,11 @@ async def core_leech_processor(client: Client, message: Message):
                     title = f"📤 **Uploading File {idx} of {total_files}...**"
                     await update_progress_ui(task_id, status_msg, title, display_name, current, total)
 
-                # --- NEW STRICT UPLOAD ROUTER ---
                 if is_img:
                     await client.send_photo(
                         chat_id=message.chat.id,
                         photo=file_path,
                         progress=upload_callback
-                        # Note: No caption passed here, as requested!
                     )
                 elif is_vid or file_path.lower().endswith((".mp4", ".mkv")):
                     await client.send_video(
@@ -378,5 +361,5 @@ async def core_leech_processor(client: Client, message: Message):
             subprocess.run(["rm", "-rf", dl_dir])
 
 if __name__ == "__main__":
-    print("Ultimate Hybrid Bot Live (Fixed Images + No Fake Bins).")
+    print("Ultimate Hybrid Bot Live (yt-dlp -> gallery-dl failover active).")
     app.run()
