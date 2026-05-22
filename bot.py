@@ -21,7 +21,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "8934301124:AAHEujpdCPQxcff6HjkDJ3QceTj63kZPQ
 app = Client("leech_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
 SEMAPHORE = asyncio.Semaphore(5)
-GDRIVE_LOCK = asyncio.Lock() # Prevents folder mixing when extracting GDrive filenames
+GDRIVE_LOCK = asyncio.Lock()
 active_tasks = {}
 last_update_time = {}
 
@@ -93,11 +93,9 @@ async def download_direct_file(url, output_path, task_id, status_msg, client, at
             response.raise_for_status()
             content_type = response.headers.get('Content-Type', '').split(';')[0]
             
-            # --- THE PINTEREST/INSTAGRAM HTML RESCUE SCRAPER ---
             if 'text/html' in content_type:
                 if attempt_og:
                     html_text = await response.text()
-                    # Hunts for OpenGraph hidden media tags inside the webpage
                     v_match = re.search(r'property="og:video(?:[:a-zA-Z0-9]+)?"\s+content="([^"]+)"|content="([^"]+)"\s+property="og:video(?:[:a-zA-Z0-9]+)?"', html_text, re.IGNORECASE)
                     i_match = re.search(r'property="og:image(?:[:a-zA-Z0-9]+)?"\s+content="([^"]+)"|content="([^"]+)"\s+property="og:image(?:[:a-zA-Z0-9]+)?"', html_text, re.IGNORECASE)
                     
@@ -181,7 +179,6 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
             raise e
 
 def gdrive_dl_sync(url, dl_dir):
-    """Synchronous safe extractor for Google Drive metadata naming"""
     match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
     file_id = match.group(1) if match else None
     if not file_id:
@@ -189,7 +186,7 @@ def gdrive_dl_sync(url, dl_dir):
         file_id = match.group(1) if match else None
         
     cwd = os.getcwd()
-    os.chdir(dl_dir) # Force gdown to use the download directory so it saves correctly
+    os.chdir(dl_dir)
     try:
         if file_id:
             res = gdown.download(id=file_id, quiet=False)
@@ -248,19 +245,16 @@ async def core_leech_processor(client: Client, message: Message):
                 clean_name = url.split("?")[0].split("/")[-1]
                 target_output = os.path.join(dl_dir, clean_name if clean_name and "." in clean_name else f"file_{task_id}.bin")
                 
-                # 1. Google Drive Dedicated Route (Now extracts official filenames flawlessly)
                 if "drive.google.com" in url or "docs.google.com" in url:
                     await status_msg.edit_text("📥 **Downloading from Google Drive...**")
                     async with GDRIVE_LOCK:
                         video_filename = await client.loop.run_in_executor(None, gdrive_dl_sync, url, dl_dir)
                     if not video_filename:
-                        raise Exception("Google Drive download failed. Ensure the link is public ('Anyone with the link can view').")
+                        raise Exception("Google Drive download failed. Ensure the link is public.")
                 
-                # 2. Direct File Links
                 elif re.search(r'\.(jpg|jpeg|png|gif|webp|pdf|zip|rar|txt|iso|mp4|mkv)$', url, re.IGNORECASE):
                     await download_direct_file(url, target_output, task_id, status_msg, client)
                 
-                # 3. Instagram / Pinterest (gallery-dl)
                 elif "instagram.com" in url or "pinterest.com" in url:
                     await status_msg.edit_text("📥 **Scraping via gallery-dl...**")
                     cmd = ["gallery-dl", "-d", dl_dir, url]
@@ -270,14 +264,12 @@ async def core_leech_processor(client: Client, message: Message):
                     if not any(os.path.isfile(os.path.join(r, f)) for r, d, files in os.walk(dl_dir) for f in files):
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
                 
-                # 4. Standard yt-dlp Route
                 else:
                     try:
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
                     except Exception as yt_err:
                         if "Task Cancelled" in str(yt_err): raise Exception("Task was cancelled by user.")
                         try:
-                            # Final fallback triggers the OpenGraph HTML Scraper
                             await download_direct_file(url, target_output, task_id, status_msg, client)
                         except Exception as dl_err:
                             if "WEBPAGE_DETECTED" in str(dl_err):
@@ -301,8 +293,6 @@ async def core_leech_processor(client: Client, message: Message):
                 check_cancellation(task_id)
                 base_name, ext = os.path.splitext(file_path)
 
-                # --- TELEGRAM PLAYABLE VIDEO HACK ---
-                # Move this to the top! Instantly renames .webm to .mp4 so Telegram native players accept it
                 if ext.lower() == ".webm":
                     new_path = base_name + ".mp4"
                     os.rename(file_path, new_path)
@@ -310,6 +300,8 @@ async def core_leech_processor(client: Client, message: Message):
                     base_name, ext = os.path.splitext(file_path)
                 
                 is_vid = is_video_stream(file_path)
+                is_img = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp"))
+                
                 final_thumb = None
                 vid_duration = 0
                 telegram_thumb = f"{base_name}_hq_thumb.jpg"
@@ -328,8 +320,8 @@ async def core_leech_processor(client: Client, message: Message):
                     title = f"📤 **Uploading File {idx} of {total_files}...**"
                     await update_progress_ui(task_id, status_msg, title, display_name, current, total)
 
-                # Send raw file directly without re-encoding
-                if is_vid or file_path.lower().endswith(".mp4"):
+                # --- NEW: 3-WAY UPLOAD ROUTER ---
+                if is_vid or file_path.lower().endswith((".mp4", ".mkv")):
                     await client.send_video(
                         chat_id=message.chat.id,
                         video=file_path,
@@ -339,7 +331,15 @@ async def core_leech_processor(client: Client, message: Message):
                         supports_streaming=True,
                         progress=upload_callback
                     )
+                elif is_img:
+                    # Uploads native photos and leaves out the caption
+                    await client.send_photo(
+                        chat_id=message.chat.id,
+                        photo=file_path,
+                        progress=upload_callback
+                    )
                 else:
+                    # Fallback for ZIPs, PDFs, raw Audio, etc.
                     await client.send_document(
                         chat_id=message.chat.id,
                         document=file_path,
@@ -362,5 +362,5 @@ async def core_leech_processor(client: Client, message: Message):
             subprocess.run(["rm", "-rf", dl_dir])
 
 if __name__ == "__main__":
-    print("Ultimate Hybrid Bot Live (HTML OG Scraper + Safe GDrive + WebM Hack).")
+    print("Ultimate Hybrid Bot Live (Fixed Image Uploading).")
     app.run()
