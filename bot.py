@@ -10,6 +10,7 @@ import mimetypes
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 import yt_dlp
+import gdown # Re-added for Google Drive support
 
 # Environment Variables from Railway
 API_ID = int(os.getenv("API_ID", 27579748))
@@ -54,7 +55,6 @@ def check_cancellation(task_id):
         raise Exception("Task was cancelled by user.")
 
 def is_video_stream(file_path):
-    """Checks if the raw file contains a valid video stream for thumbnails/streaming."""
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file_path]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -181,8 +181,20 @@ async def core_leech_processor(client: Client, message: Message):
                 clean_name = url.split("?")[0].split("/")[-1]
                 target_output = os.path.join(dl_dir, clean_name if clean_name and "." in clean_name else f"file_{task_id}.bin")
                 
-                if re.search(r'\.(jpg|jpeg|png|gif|webp|pdf|zip|rar|txt|iso|mp4|mkv)$', url, re.IGNORECASE):
+                # 1. Google Drive Dedicated Route
+                if "drive.google.com" in url or "docs.google.com" in url:
+                    await status_msg.edit_text("📥 **Downloading from Google Drive...**")
+                    def gdrive_dl():
+                        return gdown.download(url=url, output=target_output, quiet=False, fuzzy=True)
+                    video_filename = await client.loop.run_in_executor(None, gdrive_dl)
+                    if not video_filename:
+                        raise Exception("Google Drive download failed. Ensure the link is public ('Anyone with the link can view').")
+                
+                # 2. Direct File Links
+                elif re.search(r'\.(jpg|jpeg|png|gif|webp|pdf|zip|rar|txt|iso|mp4|mkv)$', url, re.IGNORECASE):
                     await download_direct_file(url, target_output, task_id, status_msg, client)
+                
+                # 3. Instagram / Pinterest (gallery-dl)
                 elif "instagram.com" in url or "pinterest.com" in url:
                     await status_msg.edit_text("📥 **Scraping via gallery-dl...**")
                     cmd = ["gallery-dl", "-d", dl_dir, url]
@@ -191,6 +203,8 @@ async def core_leech_processor(client: Client, message: Message):
                     
                     if not any(os.path.isfile(os.path.join(r, f)) for r, d, files in os.walk(dl_dir) for f in files):
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
+                
+                # 4. Standard yt-dlp Route
                 else:
                     try:
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
@@ -199,7 +213,11 @@ async def core_leech_processor(client: Client, message: Message):
                         try:
                             await download_direct_file(url, target_output, task_id, status_msg, client)
                         except Exception as dl_err:
-                            if "WEBPAGE_DETECTED" in str(dl_err): raise Exception(f"Failed to scrape site: {str(yt_err)}")
+                            if "WEBPAGE_DETECTED" in str(dl_err):
+                                # Friendly error for blocked Pinterest/Instagram images
+                                if "No video formats found" in str(yt_err):
+                                    raise Exception("No video found. If this is an image on Pinterest or Instagram, the site is blocking bots from downloading it without an account.")
+                                raise Exception(f"Failed to scrape site: {str(yt_err)}")
                             raise dl_err
 
             # --- MULTI-FILE UPLOAD LOOP ---
@@ -221,6 +239,13 @@ async def core_leech_processor(client: Client, message: Message):
                 
                 # Check if file has a valid video stream
                 is_vid = is_video_stream(file_path)
+
+                # TRICK TELEGRAM: If it's a WebM video, instantly rename it to .mp4 so Telegram treats it as a playable video!
+                if is_vid and ext.lower() == ".webm":
+                    new_path = base_name + ".mp4"
+                    os.rename(file_path, new_path)
+                    file_path = new_path
+                    base_name, ext = os.path.splitext(file_path)
 
                 final_thumb = None
                 vid_duration = 0
@@ -274,5 +299,5 @@ async def core_leech_processor(client: Client, message: Message):
             subprocess.run(["rm", "-rf", dl_dir])
 
 if __name__ == "__main__":
-    print("Hybrid Scraper Bot Live (Zero Re-Encoding).")
+    print("Hybrid Scraper Bot Live (GDrive + Zero Re-Encoding + WebM Hack).")
     app.run()
