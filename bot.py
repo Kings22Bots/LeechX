@@ -6,10 +6,12 @@ import asyncio
 import glob
 import random
 import aiohttp
+import mimetypes
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 import yt_dlp
 
+# Environment Variables
 # Environment Variables from Railway
 API_ID = int(os.getenv("API_ID", 27579748))
 API_HASH = os.getenv("API_HASH", "d9fe634f57b0b7105d4f531fecd40157")
@@ -62,18 +64,19 @@ def is_video_stream(file_path):
         return False
 
 def convert_to_playable_mp4(input_path, output_path):
+    # Added -pix_fmt yuv420p to prevent libx264 crashes on weird Telegram document video formats
     command = [
         "ffmpeg", "-i", input_path,
-        "-c:v", "libx264", "-crf", "23", "-preset", "fast",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-preset", "fast",
         "-c:a", "aac", "-b:a", "128k",
         output_path, "-y"
     ]
     try:
         subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
     except subprocess.CalledProcessError as e:
-        # Now returns the actual FFmpeg error log instead of crashing silently
-        error_msg = e.stderr[-300:] if e.stderr else "Unknown FFmpeg crash."
-        raise Exception(f"FFmpeg Transcode Error: {error_msg}")
+        # Increased error log buffer to show the actual root cause instead of stream info
+        error_msg = e.stderr[-1000:] if e.stderr else "Unknown FFmpeg crash."
+        raise Exception(f"FFmpeg Transcode Error: \n{error_msg}")
 
 def extract_random_hq_thumbnail(video_path, output_thumb):
     try:
@@ -94,10 +97,19 @@ def extract_random_hq_thumbnail(video_path, output_thumb):
         return False
 
 async def download_direct_file(url, output_path, task_id, status_msg, client):
-    """Fully asynchronous chunk downloader using aiohttp to prevent bot freezing."""
+    """Downloads files and dynamically fixes extensionless/bin files based on server headers."""
     async with aiohttp.ClientSession() as session:
         async with session.get(url) as response:
             response.raise_for_status()
+            
+            # Smart Extension Fixer for Images/Documents lacking proper URLs
+            if output_path.endswith('.bin'):
+                content_type = response.headers.get('Content-Type', '').split(';')[0]
+                ext = mimetypes.guess_extension(content_type)
+                if ext:
+                    # Rename the file path with the true extension (e.g., .jpg)
+                    output_path = output_path.replace('.bin', ext)
+            
             total_size = int(response.headers.get('Content-Length', 0))
             downloaded = 0
             filename = os.path.basename(output_path)
@@ -108,6 +120,8 @@ async def download_direct_file(url, output_path, task_id, status_msg, client):
                     f.write(chunk)
                     downloaded += len(chunk)
                     await update_progress_ui(task_id, status_msg, "📥 **Downloading direct file...**", filename, downloaded, total_size)
+                    
+            return output_path
 
 @app.on_callback_query(filters.regex(r"^cancel_(\d+)$"))
 async def cancel_handler(client: Client, callback_query: CallbackQuery):
@@ -163,8 +177,7 @@ async def core_leech_processor(client: Client, message: Message):
                 target_output = os.path.join(dl_dir, clean_name)
                 
                 if clean_name.lower().endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp', '.pdf', '.zip', '.rar', '.txt', '.iso')):
-                    await download_direct_file(url, target_output, task_id, status_msg, client)
-                    video_filename = target_output
+                    video_filename = await download_direct_file(url, target_output, task_id, status_msg, client)
                 else:
                     def ytdl_hook(d):
                         if d['status'] == 'downloading':
@@ -188,7 +201,6 @@ async def core_leech_processor(client: Client, message: Message):
                         'external_downloader_args': ['--min-split-size=1M', '--max-connection-per-server=16', '--split=16']
                     }
                     
-                    # Push yt-dlp to a background thread to prevent Telegram bot freezing
                     def extract_ytdl():
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                             info = ydl.extract_info(url, download=True)
@@ -198,10 +210,9 @@ async def core_leech_processor(client: Client, message: Message):
                         video_filename = await client.loop.run_in_executor(None, extract_ytdl)
                     except Exception as e:
                         if "Task Cancelled" in str(e): raise Exception("Task was cancelled by user.")
-                        await download_direct_file(url, target_output, task_id, status_msg, client)
-                        video_filename = target_output
+                        # Fallback applies smart naming to unknown files extracted directly
+                        video_filename = await download_direct_file(url, target_output, task_id, status_msg, client)
 
-            # Secure file discovery: Ignore incomplete Aria2c parts
             if not video_filename or not os.path.exists(video_filename):
                 actual_files = [f for f in glob.glob(f"{dl_dir}/*") if os.path.isfile(f) and not f.endswith(('.part', '.aria2', '.ytdl'))]
                 if actual_files: 
