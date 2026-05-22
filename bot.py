@@ -10,7 +10,7 @@ import mimetypes
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 import yt_dlp
-import gdown # Re-added for Google Drive support
+import gdown
 
 # Environment Variables from Railway
 API_ID = int(os.getenv("API_ID", 27579748))
@@ -115,11 +115,12 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
             downloaded = d.get('downloaded_bytes', 0)
             name = os.path.basename(d.get('filename', 'Payload'))
             asyncio.run_coroutine_threadsafe(
-                update_progress_ui(task_id, status_msg, "📥 **Downloading via yt-dlp...**", name, downloaded, total), client.loop
+                update_progress_ui(task_id, status_msg, "📥 **Downloading via Engine...**", name, downloaded, total), client.loop
             )
             
     ydl_opts = {
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestimage/best',
+        # FIX: More robust fallback chain. If it can't find an MP4, it grabs any video, then any file, then any image.
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best/bestimage',
         'merge_output_format': 'mp4',
         'outtmpl': f'{dl_dir}/%(title)s.%(ext)s',
         'progress_hooks': [ytdl_hook],
@@ -129,10 +130,33 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
         'external_downloader': 'aria2c',
         'external_downloader_args': ['--min-split-size=1M', '--max-connection-per-server=16', '--split=16']
     }
+    
     def extract():
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.extract_info(url, download=True)
-    await client.loop.run_in_executor(None, extract)
+            
+    try:
+        await client.loop.run_in_executor(None, extract)
+    except Exception as e:
+        if "Task Cancelled" in str(e): 
+            raise Exception("Task was cancelled by user.")
+            
+        # FIX: Broader string matching so grammatical changes like "is" don't break the fallback.
+        err_msg = str(e).lower()
+        if "no video" in err_msg or "requested format" in err_msg or "format is not available" in err_msg:
+            asyncio.run_coroutine_threadsafe(status_msg.edit_text("🖼 **Image post detected. Extracting high-quality image...**"), client.loop)
+            
+            ydl_img_opts = {
+                'skip_download': True, 
+                'writethumbnail': True, 
+                'outtmpl': f'{dl_dir}/%(title)s',
+            }
+            def extract_img():
+                with yt_dlp.YoutubeDL(ydl_img_opts) as ydl:
+                    ydl.extract_info(url, download=True)
+            await client.loop.run_in_executor(None, extract_img)
+        else:
+            raise e
 
 @app.on_callback_query(filters.regex(r"^cancel_(\d+)$"))
 async def cancel_handler(client: Client, callback_query: CallbackQuery):
@@ -185,7 +209,17 @@ async def core_leech_processor(client: Client, message: Message):
                 if "drive.google.com" in url or "docs.google.com" in url:
                     await status_msg.edit_text("📥 **Downloading from Google Drive...**")
                     def gdrive_dl():
-                        return gdown.download(url=url, output=target_output, quiet=False, fuzzy=True)
+                        match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
+                        file_id = match.group(1) if match else None
+                        if not file_id:
+                            match = re.search(r'id=([a-zA-Z0-9_-]+)', url)
+                            file_id = match.group(1) if match else None
+                            
+                        if file_id:
+                            return gdown.download(id=file_id, output=target_output, quiet=False)
+                        else:
+                            return gdown.download(url=url, output=target_output, quiet=False)
+                            
                     video_filename = await client.loop.run_in_executor(None, gdrive_dl)
                     if not video_filename:
                         raise Exception("Google Drive download failed. Ensure the link is public ('Anyone with the link can view').")
@@ -214,9 +248,6 @@ async def core_leech_processor(client: Client, message: Message):
                             await download_direct_file(url, target_output, task_id, status_msg, client)
                         except Exception as dl_err:
                             if "WEBPAGE_DETECTED" in str(dl_err):
-                                # Friendly error for blocked Pinterest/Instagram images
-                                if "No video formats found" in str(yt_err):
-                                    raise Exception("No video found. If this is an image on Pinterest or Instagram, the site is blocking bots from downloading it without an account.")
                                 raise Exception(f"Failed to scrape site: {str(yt_err)}")
                             raise dl_err
 
@@ -237,10 +268,9 @@ async def core_leech_processor(client: Client, message: Message):
                 check_cancellation(task_id)
                 base_name, ext = os.path.splitext(file_path)
                 
-                # Check if file has a valid video stream
                 is_vid = is_video_stream(file_path)
 
-                # TRICK TELEGRAM: If it's a WebM video, instantly rename it to .mp4 so Telegram treats it as a playable video!
+                # TRICK TELEGRAM: Rename WebM to MP4 natively!
                 if is_vid and ext.lower() == ".webm":
                     new_path = base_name + ".mp4"
                     os.rename(file_path, new_path)
@@ -299,5 +329,5 @@ async def core_leech_processor(client: Client, message: Message):
             subprocess.run(["rm", "-rf", dl_dir])
 
 if __name__ == "__main__":
-    print("Hybrid Scraper Bot Live (GDrive + Zero Re-Encoding + WebM Hack).")
+    print("Hybrid Scraper Bot Live (GDrive Patched + Broad Image Fallback + WebM Hack).")
     app.run()
