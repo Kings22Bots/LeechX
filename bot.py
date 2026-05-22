@@ -57,10 +57,17 @@ def check_cancellation(task_id):
         raise Exception("Task was cancelled by user.")
 
 def is_video_stream(file_path):
+    """Safely checks for video streams while strictly ignoring images disguised as video codecs."""
+    if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')):
+        return False
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file_path]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        return len(res.stdout.strip()) > 0
+        codec = res.stdout.strip().lower()
+        # Prevent FFmpeg from treating JPEGs/PNGs as video streams
+        if codec in ['mjpeg', 'png', 'webp', 'gif', 'bmp']:
+            return False
+        return len(codec) > 0
     except Exception:
         return False
 
@@ -127,6 +134,16 @@ async def download_direct_file(url, output_path, task_id, status_msg, client, at
                     f.write(chunk)
                     downloaded += len(chunk)
                     await update_progress_ui(task_id, status_msg, "📥 **Downloading direct file...**", filename, downloaded, total_size)
+            
+            # --- FAKE BINARY DETECTOR ---
+            # Catches blocked anti-bot pages disguising themselves as data files
+            if output_path.endswith('.bin'):
+                with open(output_path, 'rb') as f:
+                    head = f.read(100).lower()
+                if b'<!doctype html' in head or b'<html' in head:
+                    os.remove(output_path)
+                    raise Exception("WEBPAGE_DETECTED")
+                    
             return output_path
 
 async def run_ytdl(url, dl_dir, task_id, status_msg, client):
@@ -299,8 +316,8 @@ async def core_leech_processor(client: Client, message: Message):
                     file_path = new_path
                     base_name, ext = os.path.splitext(file_path)
                 
-                is_vid = is_video_stream(file_path)
-                is_img = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp"))
+                is_img = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
+                is_vid = False if is_img else is_video_stream(file_path)
                 
                 final_thumb = None
                 vid_duration = 0
@@ -320,8 +337,15 @@ async def core_leech_processor(client: Client, message: Message):
                     title = f"📤 **Uploading File {idx} of {total_files}...**"
                     await update_progress_ui(task_id, status_msg, title, display_name, current, total)
 
-                # --- NEW: 3-WAY UPLOAD ROUTER ---
-                if is_vid or file_path.lower().endswith((".mp4", ".mkv")):
+                # --- NEW STRICT UPLOAD ROUTER ---
+                if is_img:
+                    await client.send_photo(
+                        chat_id=message.chat.id,
+                        photo=file_path,
+                        progress=upload_callback
+                        # Note: No caption passed here, as requested!
+                    )
+                elif is_vid or file_path.lower().endswith((".mp4", ".mkv")):
                     await client.send_video(
                         chat_id=message.chat.id,
                         video=file_path,
@@ -331,15 +355,7 @@ async def core_leech_processor(client: Client, message: Message):
                         supports_streaming=True,
                         progress=upload_callback
                     )
-                elif is_img:
-                    # Uploads native photos and leaves out the caption
-                    await client.send_photo(
-                        chat_id=message.chat.id,
-                        photo=file_path,
-                        progress=upload_callback
-                    )
                 else:
-                    # Fallback for ZIPs, PDFs, raw Audio, etc.
                     await client.send_document(
                         chat_id=message.chat.id,
                         document=file_path,
@@ -362,5 +378,5 @@ async def core_leech_processor(client: Client, message: Message):
             subprocess.run(["rm", "-rf", dl_dir])
 
 if __name__ == "__main__":
-    print("Ultimate Hybrid Bot Live (Fixed Image Uploading).")
+    print("Ultimate Hybrid Bot Live (Fixed Images + No Fake Bins).")
     app.run()
