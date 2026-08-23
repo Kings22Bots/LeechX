@@ -7,6 +7,7 @@ import glob
 import random
 import aiohttp
 import mimetypes
+import zipfile
 import html as pyhtml
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
@@ -154,7 +155,7 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
             )
             
     ydl_opts = {
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', # Strictly searches for video
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
         'merge_output_format': 'mp4',
         'outtmpl': f'{dl_dir}/%(title)s.%(ext)s',
         'progress_hooks': [ytdl_hook],
@@ -169,28 +170,109 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client):
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.extract_info(url, download=True)
             
-    # We run this and let any errors (like "No video found") bubble up to the router!
     await client.loop.run_in_executor(None, extract)
 
 def gdrive_dl_sync(url, dl_dir):
-    match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
-    file_id = match.group(1) if match else None
-    if not file_id:
-        match = re.search(r'id=([a-zA-Z0-9_-]+)', url)
-        file_id = match.group(1) if match else None
-        
     cwd = os.getcwd()
     os.chdir(dl_dir)
     try:
-        if file_id:
-            res = gdown.download(id=file_id, quiet=False)
+        # Detect if it's a folder URL
+        if "/folders/" in url or "folderview" in url:
+            res = gdown.download_folder(url=url, quiet=False, use_cookies=False)
+            return dl_dir if res else None
         else:
-            res = gdown.download(url=url, quiet=False)
-        if res:
-            return os.path.join(cwd, dl_dir, res)
-        return None
+            match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
+            file_id = match.group(1) if match else None
+            if not file_id:
+                match = re.search(r'id=([a-zA-Z0-9_-]+)', url)
+                file_id = match.group(1) if match else None
+                
+            if file_id:
+                res = gdown.download(id=file_id, quiet=False)
+            else:
+                res = gdown.download(url=url, quiet=False)
+            if res:
+                return os.path.join(cwd, dl_dir, res)
+            return None
     finally:
         os.chdir(cwd)
+
+# --- REUSABLE UPLOAD FUNCTION ---
+async def process_and_upload_files(client, message, dl_dir, task_id, status_msg):
+    actual_files = []
+    for root, dirs, files in os.walk(dl_dir):
+        for f in files:
+            if not f.endswith(('.part', '.aria2', '.ytdl', '.sqlite3', '.json')):
+                actual_files.append(os.path.join(root, f))
+    
+    actual_files.sort()
+    total_files = len(actual_files)
+    
+    if total_files == 0:
+        raise FileNotFoundError("Engine failed to extract media or the link/folder is empty.")
+
+    for idx, file_path in enumerate(actual_files, 1):
+        check_cancellation(task_id)
+        base_name, ext = os.path.splitext(file_path)
+
+        if ext.lower() == ".webm":
+            new_path = base_name + ".mp4"
+            os.rename(file_path, new_path)
+            file_path = new_path
+            base_name, ext = os.path.splitext(file_path)
+        
+        is_img = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
+        is_vid = False if is_img else is_video_stream(file_path)
+        
+        final_thumb = None
+        vid_duration = 0
+        telegram_thumb = f"{base_name}_hq_thumb.jpg"
+        
+        if is_vid or file_path.lower().endswith(".mp4"):
+            check_cancellation(task_id)
+            vid_duration = get_video_duration(file_path) 
+            await status_msg.edit_text(f"🖼 **Extracting preview for File {idx}/{total_files}...**")
+            if extract_random_hq_thumbnail(file_path, telegram_thumb, vid_duration):
+                final_thumb = telegram_thumb
+
+        display_name = os.path.basename(file_path)
+        
+        def make_upload_callback(current_idx, total_count, name):
+            async def upload_callback(current, total):
+                check_cancellation(task_id)
+                title = f"📤 **Uploading File {current_idx} of {total_count}...**"
+                await update_progress_ui(task_id, status_msg, title, name, current, total)
+            return upload_callback
+
+        cb = make_upload_callback(idx, total_files, display_name)
+
+        if is_img:
+            await client.send_photo(
+                chat_id=message.chat.id,
+                photo=file_path,
+                progress=cb
+            )
+        elif is_vid or file_path.lower().endswith((".mp4", ".mkv")):
+            await client.send_video(
+                chat_id=message.chat.id,
+                video=file_path,
+                caption=f"🎬 **File {idx}/{total_files}:** `{display_name}`",
+                thumb=final_thumb,
+                duration=vid_duration,
+                supports_streaming=True,
+                progress=cb
+            )
+        else:
+            await client.send_document(
+                chat_id=message.chat.id,
+                document=file_path,
+                caption=f"📁 **File {idx}/{total_files}:** `{display_name}`",
+                progress=cb
+            )
+        
+        os.remove(file_path)
+
+    await status_msg.delete()
 
 @app.on_callback_query(filters.regex(r"^cancel_(\d+)$"))
 async def cancel_handler(client: Client, callback_query: CallbackQuery):
@@ -201,7 +283,67 @@ async def cancel_handler(client: Client, callback_query: CallbackQuery):
     else:
         await callback_query.answer("❌ Task already finished or expired.", show_alert=True)
 
-@app.on_message(filters.regex(r"https?://[^\s]+"))
+
+# --- NEW: UNZIP COMMAND HANDLER ---
+@app.on_message(filters.command("unzip"))
+async def unzip_handler(client: Client, message: Message):
+    if not message.reply_to_message or not message.reply_to_message.document:
+        await message.reply_text("❌ **Usage:** Please reply to a compressed `.zip` file with `/unzip`")
+        return
+    
+    doc = message.reply_to_message.document
+    if not doc.file_name.lower().endswith('.zip'):
+        await message.reply_text("❌ The replied file must be a `.zip` archive.")
+        return
+
+    task_id = message.id
+    active_tasks[task_id] = {"cancelled": False}
+    
+    status_msg = await message.reply_text(
+        "⏳ **Queueing unzip task...**",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_{task_id}")]])
+    )
+
+    async with SEMAPHORE:
+        dl_dir = f"dl_{task_id}"
+        os.makedirs(dl_dir, exist_ok=True)
+        
+        try:
+            await status_msg.edit_text("📥 **Downloading zip file to server...**")
+            
+            async def tg_dl_callback(current, total):
+                check_cancellation(task_id)
+                await update_progress_ui(task_id, status_msg, "📥 **Downloading Zip...**", doc.file_name, current, total)
+            
+            zip_path = await client.download_media(message.reply_to_message, file_name=f"{dl_dir}/{doc.file_name}", progress=tg_dl_callback)
+            
+            await status_msg.edit_text("🗜 **Unzipping contents...**")
+            
+            extract_dir = os.path.join(dl_dir, "extracted")
+            os.makedirs(extract_dir, exist_ok=True)
+            
+            def extract_zip():
+                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+                    zip_ref.extractall(extract_dir)
+            
+            await client.loop.run_in_executor(None, extract_zip)
+            os.remove(zip_path) # Clean up the heavy zip before uploading
+
+            # Push extracted contents to the same upload logic
+            await process_and_upload_files(client, message, extract_dir, task_id, status_msg)
+            
+        except Exception as e:
+            try:
+                await status_msg.edit_text(f"❌ **Task Halted:**\n`{str(e)}`")
+            except Exception:
+                pass
+        finally:
+            active_tasks.pop(task_id, None)
+            subprocess.run(["rm", "-rf", dl_dir])
+
+
+# Ignore /unzip links to avoid colliding handlers
+@app.on_message(filters.regex(r"https?://[^\s]+") & ~filters.command("unzip"))
 async def core_leech_processor(client: Client, message: Message):
     url = message.text.strip()
     task_id = message.id
@@ -220,7 +362,6 @@ async def core_leech_processor(client: Client, message: Message):
             check_cancellation(task_id)
             await status_msg.edit_text("⚙️ **Processing download path...**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_{task_id}")]]))
             
-            # --- PATH A: TELEGRAM LINKS ---
             tg_match = re.search(r"t\.me\/(c\/)?([a-zA-Z0-9_]+)\/(\d+)", url)
             if tg_match:
                 is_private = tg_match.group(1) is not None
@@ -234,12 +375,10 @@ async def core_leech_processor(client: Client, message: Message):
                     await update_progress_ui(task_id, status_msg, "📥 **Downloading Telegram file...**", "Telegram_Media", current, total)
                 await client.download_media(target_msg, file_name=f"{dl_dir}/", progress=tg_dl_callback)
             
-            # --- PATH B: WEB HYBRID ROUTER ---
             else:
                 clean_name = url.split("?")[0].split("/")[-1]
                 target_output = os.path.join(dl_dir, clean_name if clean_name and "." in clean_name else f"file_{task_id}.bin")
                 
-                # 1. Google Drive Dedicated Route
                 if "drive.google.com" in url or "docs.google.com" in url:
                     await status_msg.edit_text("📥 **Downloading from Google Drive...**")
                     async with GDRIVE_LOCK:
@@ -247,11 +386,9 @@ async def core_leech_processor(client: Client, message: Message):
                     if not video_filename:
                         raise Exception("Google Drive download failed. Ensure the link is public.")
                 
-                # 2. Direct Explicit Files
                 elif re.search(r'\.(jpg|jpeg|png|gif|webp|pdf|zip|rar|txt|iso|mp4|mkv)$', url, re.IGNORECASE):
                     await download_direct_file(url, target_output, task_id, status_msg, client)
                 
-                # 3. Dynamic Tool Switcher (yt-dlp for video -> gallery-dl for images)
                 else:
                     try:
                         await run_ytdl(url, dl_dir, task_id, status_msg, client)
@@ -259,14 +396,12 @@ async def core_leech_processor(client: Client, message: Message):
                         if "Task Cancelled" in str(yt_err): raise Exception("Task was cancelled by user.")
                         
                         err_msg = str(yt_err).lower()
-                        # If yt-dlp fails to find a video, switch to gallery-dl!
                         if "no video" in err_msg or "requested format" in err_msg or "format is not available" in err_msg or "unsupported url" in err_msg:
                             await status_msg.edit_text("🖼 **Image/Carousel detected! Extracting via gallery-dl...**")
                             cmd = ["gallery-dl", "-d", dl_dir, url]
                             process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                             await process.communicate()
                             
-                            # If gallery-dl also fails, try the HTML direct ripper as a final resort
                             if not any(os.path.isfile(os.path.join(r, f)) for r, d, files in os.walk(dl_dir) for f in files):
                                 try:
                                     await download_direct_file(url, target_output, task_id, status_msg, client)
@@ -277,78 +412,8 @@ async def core_leech_processor(client: Client, message: Message):
                         else:
                             raise Exception(f"Video extraction failed: {str(yt_err)}")
 
-            # --- MULTI-FILE UPLOAD LOOP ---
-            actual_files = []
-            for root, dirs, files in os.walk(dl_dir):
-                for f in files:
-                    if not f.endswith(('.part', '.aria2', '.ytdl', '.sqlite3', '.json')):
-                        actual_files.append(os.path.join(root, f))
-            
-            actual_files.sort()
-            total_files = len(actual_files)
-            
-            if total_files == 0:
-                raise FileNotFoundError("Engine failed to extract media or link is invalid.")
-
-            for idx, file_path in enumerate(actual_files, 1):
-                check_cancellation(task_id)
-                base_name, ext = os.path.splitext(file_path)
-
-                # Instantly rename .webm to .mp4
-                if ext.lower() == ".webm":
-                    new_path = base_name + ".mp4"
-                    os.rename(file_path, new_path)
-                    file_path = new_path
-                    base_name, ext = os.path.splitext(file_path)
-                
-                is_img = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
-                is_vid = False if is_img else is_video_stream(file_path)
-                
-                final_thumb = None
-                vid_duration = 0
-                telegram_thumb = f"{base_name}_hq_thumb.jpg"
-                
-                if is_vid or file_path.lower().endswith(".mp4"):
-                    check_cancellation(task_id)
-                    vid_duration = get_video_duration(file_path) 
-                    await status_msg.edit_text(f"🖼 **Extracting preview for File {idx}/{total_files}...**")
-                    if extract_random_hq_thumbnail(file_path, telegram_thumb, vid_duration):
-                        final_thumb = telegram_thumb
-
-                display_name = os.path.basename(file_path)
-                
-                async def upload_callback(current, total):
-                    check_cancellation(task_id)
-                    title = f"📤 **Uploading File {idx} of {total_files}...**"
-                    await update_progress_ui(task_id, status_msg, title, display_name, current, total)
-
-                if is_img:
-                    await client.send_photo(
-                        chat_id=message.chat.id,
-                        photo=file_path,
-                        progress=upload_callback
-                    )
-                elif is_vid or file_path.lower().endswith((".mp4", ".mkv")):
-                    await client.send_video(
-                        chat_id=message.chat.id,
-                        video=file_path,
-                        caption=f"🎬 **File {idx}/{total_files}:** `{display_name}`",
-                        thumb=final_thumb,
-                        duration=vid_duration,
-                        supports_streaming=True,
-                        progress=upload_callback
-                    )
-                else:
-                    await client.send_document(
-                        chat_id=message.chat.id,
-                        document=file_path,
-                        caption=f"📁 **File {idx}/{total_files}:** `{display_name}`",
-                        progress=upload_callback
-                    )
-                
-                os.remove(file_path)
-
-            await status_msg.delete()
+            # --- MULTI-FILE UPLOAD LOOP NOW USES THE HELPER ---
+            await process_and_upload_files(client, message, dl_dir, task_id, status_msg)
 
         except Exception as e:
             try:
