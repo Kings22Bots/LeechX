@@ -165,8 +165,9 @@ async def run_ytdl(url, dl_dir, task_id, status_msg, client, ytdl_format=None):
         'restrictfilenames': True,
         'writethumbnail': False,
         'cookiefile': None,
-        'external_downloader': 'aria2c',
-        'external_downloader_args': ['--min-split-size=1M', '--max-connection-per-server=16', '--split=16']
+        # FIX: Force native downloader for m3u8 to prevent aria2c from corrupting timestamps
+        'external_downloader': {'default': 'aria2c', 'm3u8': 'native'},
+        'external_downloader_args': {'default': ['--min-split-size=1M', '--max-connection-per-server=16', '--split=16']}
     }
     
     def extract():
@@ -215,16 +216,38 @@ async def process_and_upload_files(client, message, dl_dir, task_id, status_msg)
     for idx, file_path in enumerate(actual_files, 1):
         check_cancellation(task_id)
         base_name, ext = os.path.splitext(file_path)
-
-        if ext.lower() == ".webm":
-            new_path = base_name + ".mp4"
-            os.rename(file_path, new_path)
-            file_path = new_path
-            base_name, ext = os.path.splitext(file_path)
         
         is_img = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
         is_vid = False if is_img else is_video_stream(file_path)
         
+        # --- FFmpeg FASTSTART & TIMELINE FIX ---
+        # Apply faststart and fix timestamp gaps before uploading so Telegram can seek
+        if is_vid or ext.lower() in [".mp4", ".mkv", ".webm"]:
+            check_cancellation(task_id)
+            await status_msg.edit_text(f"⚙️ **Optimizing video stream for Telegram (Fixing seekbar)...**")
+            fixed_path = os.path.join(os.path.dirname(file_path), f"opt_{os.path.basename(file_path)}")
+            
+            remux_cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", file_path,
+                "-c", "copy",                 # Copy video/audio without re-encoding
+                "-movflags", "+faststart",    # Move MOOV atom to the front
+                "-fflags", "+genpts",         # Generate missing PTS timestamps
+                fixed_path, "-y"
+            ]
+            
+            try:
+                proc = await asyncio.create_subprocess_exec(*remux_cmd)
+                await proc.communicate()
+                # If remux succeeds, swap out the file paths
+                if proc.returncode == 0 and os.path.exists(fixed_path):
+                    os.remove(file_path)
+                    file_path = fixed_path
+                    base_name, ext = os.path.splitext(file_path)
+            except Exception:
+                pass # If it fails (incompatible codecs), safely fallback to original file
+        # ---------------------------------------
+
         final_thumb = None
         vid_duration = 0
         telegram_thumb = f"{base_name}_hq_thumb.jpg"
@@ -451,5 +474,79 @@ async def initial_leech_processor(client: Client, message: Message):
         status_msg = await message.reply_text("⏳ **Queueing task (Max 5 allowed)...**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_{task_id}")]]))
         await start_download(client, message, url, task_id, status_msg, custom_format=None)
 
+
 # Extracted Download Core 
-async def start_download(client: Client, message: Messa
+async def start_download(client: Client, message: Message, url: str, task_id: int, status_msg: Message, custom_format: str = None):
+    async with SEMAPHORE:
+        dl_dir = f"dl_{task_id}"
+        os.makedirs(dl_dir, exist_ok=True)
+        
+        try:
+            check_cancellation(task_id)
+            await status_msg.edit_text("⚙️ **Processing download path...**", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_{task_id}")]]))
+            
+            tg_match = re.search(r"t\.me\/(c\/)?([a-zA-Z0-9_]+)\/(\d+)", url)
+            if tg_match:
+                is_private = tg_match.group(1) is not None
+                chat_target = int(f"-100{tg_match.group(2)}") if is_private else tg_match.group(2)
+                target_msg_id = int(tg_match.group(3))
+                target_msg = await client.get_messages(chat_target, target_msg_id)
+                if not target_msg.media: raise Exception("Provided Telegram link contains no media payload.")
+                
+                async def tg_dl_callback(current, total):
+                    check_cancellation(task_id)
+                    await update_progress_ui(task_id, status_msg, "📥 **Downloading Telegram file...**", "Telegram_Media", current, total)
+                await client.download_media(target_msg, file_name=f"{dl_dir}/", progress=tg_dl_callback)
+            
+            else:
+                clean_name = url.split("?")[0].split("/")[-1]
+                target_output = os.path.join(dl_dir, clean_name if clean_name and "." in clean_name else f"file_{task_id}.bin")
+                
+                if "drive.google.com" in url or "docs.google.com" in url:
+                    await status_msg.edit_text("📥 **Downloading from Google Drive...**")
+                    async with GDRIVE_LOCK:
+                        video_filename = await client.loop.run_in_executor(None, gdrive_dl_sync, url, dl_dir)
+                    if not video_filename:
+                        raise Exception("Google Drive download failed. Ensure the link is public.")
+                
+                elif re.search(r'\.(jpg|jpeg|png|gif|webp|pdf|zip|rar|txt|iso|mp4|mkv)$', url, re.IGNORECASE):
+                    await download_direct_file(url, target_output, task_id, status_msg, client)
+                
+                else:
+                    try:
+                        await run_ytdl(url, dl_dir, task_id, status_msg, client, ytdl_format=custom_format)
+                    except Exception as yt_err:
+                        if "Task Cancelled" in str(yt_err): raise Exception("Task was cancelled by user.")
+                        
+                        err_msg = str(yt_err).lower()
+                        if "no video" in err_msg or "requested format" in err_msg or "format is not available" in err_msg or "unsupported url" in err_msg:
+                            await status_msg.edit_text("🖼 **Image/Carousel detected! Extracting via gallery-dl...**")
+                            cmd = ["gallery-dl", "-d", dl_dir, url]
+                            process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                            await process.communicate()
+                            
+                            if not any(os.path.isfile(os.path.join(r, f)) for r, d, files in os.walk(dl_dir) for f in files):
+                                try:
+                                    await download_direct_file(url, target_output, task_id, status_msg, client)
+                                except Exception as dl_err:
+                                    if "WEBPAGE_DETECTED" in str(dl_err):
+                                        raise Exception("The site blocked the bot. (Account or Cookie required).")
+                                    raise dl_err
+                        else:
+                            raise Exception(f"Video extraction failed: {str(yt_err)}")
+
+            await process_and_upload_files(client, message, dl_dir, task_id, status_msg)
+
+        except Exception as e:
+            try:
+                error_text = str(e).replace("WEBPAGE_DETECTED", "This link points to a webpage, not a direct file.")
+                await status_msg.edit_text(f"❌ **Task Halted:**\n`{error_text}`")
+            except Exception:
+                pass
+        finally:
+            active_tasks.pop(task_id, None)
+            subprocess.run(["rm", "-rf", dl_dir])
+
+if __name__ == "__main__":
+    print("Ultimate Hybrid Bot Live (Quality Selection System Online + FastStart Seek Fix).")
+    app.run()
