@@ -15,9 +15,9 @@ import yt_dlp
 import gdown
 
 # Environment Variables from Railway
-API_ID = int(os.getenv("API_ID", 27579748))
-API_HASH = os.getenv("API_HASH", "d9fe634f57b0b7105d4f531fecd40157")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8938780097:AAFquLJnVFCJYDAMiiIF2uYnUQ90voKUAgM")
+API_ID = int(os.getenv("API_ID", 30026101))
+API_HASH = os.getenv("API_HASH", "2c198680b45fe003e610bb49f57ae16f")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9124810230:AAGthY1ObCJLsMNI8reoMskch0JVuWd4tl8")
 
 app = Client("leech_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
