@@ -3,4 +3,5 @@ tgcrypto
 aiohttp
 yt-dlp
 gallery-dl
-gdown
+gdown>=5.2.0
+
