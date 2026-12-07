@@ -2,6 +2,7 @@ import os
 import re
 import time
 import shutil
+import inspect
 import subprocess
 import asyncio
 import random
@@ -68,8 +69,11 @@ def check_cancellation(task_id):
     if active_tasks.get(task_id, {}).get("cancelled"):
         raise Exception("Task was cancelled by user.")
 
+def is_binary_part(file_path):
+    return bool(re.search(r"\.part\d+$", file_path, re.IGNORECASE))
+
 def is_video_stream(file_path):
-    if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')):
+    if is_binary_part(file_path) or file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif')):
         return False
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", file_path]
@@ -279,7 +283,15 @@ def gdrive_dl_sync(url, dl_dir):
     os.chdir(dl_dir)
     try:
         if "/folders/" in url or "folderview" in url:
-            res = gdown.download_folder(url=url, quiet=False, use_cookies=False, remaining_ok=True)
+            if not hasattr(gdown, "download_folder"):
+                raise Exception("Installed gdown version is too old for folder downloads. Upgrade gdown>=5.2.0.")
+            params = inspect.signature(gdown.download_folder).parameters
+            kwargs = {"url": url, "quiet": False}
+            if "use_cookies" in params:
+                kwargs["use_cookies"] = False
+            if "remaining_ok" in params:
+                kwargs["remaining_ok"] = True
+            res = gdown.download_folder(**kwargs)
             return dl_dir if res else None
         else:
             match = re.search(r'/d/([a-zA-Z0-9_-]+)', url)
@@ -288,12 +300,22 @@ def gdrive_dl_sync(url, dl_dir):
                 match = re.search(r'id=([a-zA-Z0-9_-]+)', url)
                 file_id = match.group(1) if match else None
 
+            params = inspect.signature(gdown.download).parameters
+            kwargs = {"quiet": False}
+
             if file_id:
-                res = gdown.download(id=file_id, quiet=False, fuzzy=True)
+                if "id" in params:
+                    kwargs["id"] = file_id
+                else:
+                    kwargs["url"] = f"https://drive.google.com/uc?id={file_id}"
             else:
-                res = gdown.download(url=url, quiet=False, fuzzy=True)
+                kwargs["url"] = url
+                if "fuzzy" in params:
+                    kwargs["fuzzy"] = True
+
+            res = gdown.download(**kwargs)
             if res:
-                return os.path.join(cwd, dl_dir, res)
+                return os.path.join(dl_dir, res)
             return None
     finally:
         os.chdir(cwd)
@@ -363,15 +385,16 @@ async def upload_single_file(client, message, file_path, label_prefix, task_id, 
         file_path = new_path
         base_name, ext = os.path.splitext(file_path)
 
-    is_img = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
-    is_vid = False if is_img else is_video_stream(file_path)
+    force_doc = is_binary_part(file_path)
+    is_img = False if force_doc else file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))
+    is_vid = False if (force_doc or is_img) else is_video_stream(file_path)
 
     final_thumb = None
     vid_duration = 0
     telegram_thumb = f"{base_name}_hq_thumb.jpg"
 
     try:
-        if is_vid or file_path.lower().endswith(".mp4"):
+        if is_vid or (not force_doc and file_path.lower().endswith(".mp4")):
             check_cancellation(task_id)
             vid_duration = get_video_duration(file_path)
             await safe_edit(status_msg, f"🖼 **Extracting preview for {label_prefix}...**")
@@ -390,7 +413,7 @@ async def upload_single_file(client, message, file_path, label_prefix, task_id, 
                 photo=file_path,
                 progress=upload_callback
             )
-        elif is_vid or file_path.lower().endswith((".mp4", ".mkv")):
+        elif is_vid or (not force_doc and file_path.lower().endswith((".mp4", ".mkv"))):
             await client.send_video(
                 chat_id=message.chat.id,
                 video=file_path,
@@ -499,7 +522,7 @@ async def unzip_handler(client: Client, message: Message):
     )
 
     async with SEMAPHORE:
-        dl_dir = f"dl_{task_id}"
+        dl_dir = os.path.abspath(f"dl_{task_id}")
         extract_dir = os.path.join(dl_dir, "extracted")
         os.makedirs(extract_dir, exist_ok=True)
 
@@ -522,13 +545,14 @@ async def unzip_handler(client: Client, message: Message):
                     progress=tg_dl_callback
                 )
 
-            zip_files = [
-                os.path.join(r, f)
-                for r, _, files in os.walk(dl_dir)
-                if not r.startswith(extract_dir)
-                for f in files
-                if f.lower().endswith(".zip")
-            ]
+            zip_files = []
+            for r, _, files in os.walk(dl_dir):
+                if r.startswith(extract_dir):
+                    continue
+                for f in files:
+                    full_path = os.path.join(r, f)
+                    if f.lower().endswith(".zip") or zipfile.is_zipfile(full_path):
+                        zip_files.append(full_path)
 
             if not zip_files:
                 raise Exception("No .zip archive found to extract.")
@@ -564,7 +588,7 @@ async def core_leech_processor(client: Client, message: Message):
     )
 
     async with SEMAPHORE:
-        dl_dir = f"dl_{task_id}"
+        dl_dir = os.path.abspath(f"dl_{task_id}")
         os.makedirs(dl_dir, exist_ok=True)
 
         try:
@@ -586,5 +610,5 @@ async def core_leech_processor(client: Client, message: Message):
             shutil.rmtree(dl_dir, ignore_errors=True)
 
 if __name__ == "__main__":
-    print("Ultimate Leech Bot Supports Google Drive use /unzip to unzip file, suppors X, Instagram, YouTub, Direct Link etc).")
+    print("Ultimate Leech Bot Live (Google Drive, /unzip, X, Instagram, YouTube, Direct Links, >2GB Auto-Split).")
     app.run()
